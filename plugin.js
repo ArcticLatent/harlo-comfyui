@@ -1,0 +1,546 @@
+// @ts-check
+/// <reference path="./harlo.d.ts" />
+
+// The ComfyUI plugin's code: the panel beside sessions, its buttons, and
+// the views under calls of ComfyUI's tools. It reaches ComfyUI's own web
+// API on this computer; agents reach ComfyUI through its MCP server.
+
+const DEFAULT_ADDRESS = "http://127.0.0.1:8188";
+/** Where the panel may reach ComfyUI: plugin.json's `permissions.network`. */
+const REACHABLE = ["127.0.0.1:8188", "localhost:8188", "127.0.0.1:8000", "localhost:8000"];
+const SETTINGS_PAGE = "Settings → Extensions → Plugins → comfyui";
+
+const IMAGE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+const VIDEO = /\.(mp4|webm|mov|mkv|m4v)$/i;
+const AUDIO = /\.(flac|mp3|wav|ogg|opus|m4a|aac)$/i;
+
+/** A view's limits (Harlo allows 200 parts and 4 videos). */
+const MOST_PICTURES = 24;
+const MOST_VIDEOS = 4;
+const MOST_OTHERS = 8;
+/** Jobs the panel lists. */
+const RECENT_JOBS = 8;
+
+// ---------------------------------------------------------------- ComfyUI
+
+/** The address ComfyUI listens at, without a trailing slash. */
+async function address() {
+  const said = await harlo.settings.get("url");
+  const text = typeof said === "string" && said.trim() ? said.trim() : DEFAULT_ADDRESS;
+  return text.replace(/\/+$/, "");
+}
+
+/** `host:port` of an address, with the scheme's own port when it names none. */
+function hostOf(url) {
+  const m = /^(https?):\/\/([^/?#]+)/i.exec(url);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase();
+  let host = m[2].toLowerCase().replace(/^.*@/, "");
+  if (!/:\d+$/.test(host.replace(/^\[.*\]/, ""))) host += scheme === "https" ? ":443" : ":80";
+  return host;
+}
+
+/** Whether the plugin may reach `url` (and so show what it points at). */
+function reachable(url) {
+  const host = hostOf(url);
+  return host !== null && url.toLowerCase().startsWith("http://") && REACHABLE.includes(host);
+}
+
+/** ComfyUI's answer to GET `path`, as JSON. */
+async function get(base, path) {
+  const r = await harlo.fetch(base + path);
+  if (!r.ok) throw new Error(`ComfyUI answered ${r.status} to ${path}.`);
+  return r.json();
+}
+
+/** Sends `body` to ComfyUI's `path`. */
+async function post(base, path, body) {
+  const r = await harlo.fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  });
+  if (!r.ok) throw new Error(`ComfyUI answered ${r.status} to ${path}.`);
+}
+
+/** The address of one of ComfyUI's files ({filename, subfolder, type}). */
+function fileUrl(base, file) {
+  const q = (k, v) => `${k}=${encodeURIComponent(v ?? "")}`;
+  return `${base}/view?${q("filename", file.filename)}&${q("subfolder", file.subfolder)}&${q("type", file.type || "output")}`;
+}
+
+/** A file's name from its path or address (`filename=` for ComfyUI's). */
+function nameOf(src) {
+  const named = /[?&]filename=([^&#]+)/.exec(src);
+  if (named) {
+    try {
+      return decodeURIComponent(named[1].replace(/\+/g, " "));
+    } catch {
+      return named[1];
+    }
+  }
+  return src.replace(/[?#].*$/, "").split(/[\\/]/).pop() || src;
+}
+
+/** "image", "video", "audio" or null, by a file's name. */
+function kindOf(src) {
+  const name = nameOf(src);
+  if (IMAGE.test(name)) return "image";
+  if (VIDEO.test(name)) return "video";
+  if (AUDIO.test(name)) return "audio";
+  return null;
+}
+
+// ---------------------------------------------------------------- words
+
+/** Bytes as words: "12.3 GB". */
+function size(bytes) {
+  if (typeof bytes !== "number" || !isFinite(bytes)) return "?";
+  const units = ["bytes", "KB", "MB", "GB", "TB"];
+  let n = bytes;
+  let unit = 0;
+  while (n >= 1000 && unit < units.length - 1) {
+    n /= 1000;
+    unit += 1;
+  }
+  return `${unit === 0 ? n : n.toFixed(n < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
+/** Seconds as words: "16 s", "2 min 5 s". */
+function seconds(s) {
+  if (typeof s !== "number" || !isFinite(s)) return null;
+  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)} s`;
+  const m = Math.floor(s / 60);
+  return `${m} min ${Math.round(s - m * 60)} s`;
+}
+
+/** "3 pictures", "1 video"… */
+function counted(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** A job's ID, short. */
+function short(id) {
+  return String(id ?? "").slice(0, 8);
+}
+
+/** A graphics card's name without ComfyUI's device words. */
+function cardName(device) {
+  const name = String(device?.name ?? "");
+  return name.replace(/^cuda:\d+\s*/, "").replace(/\s*:\s*\w+$/, "") || name || "?";
+}
+
+// ---------------------------------------------------------------- media
+
+/**
+ * The parts that show `sources` (addresses or files): pictures in a
+ * gallery, videos one under another, and the rest as a list that opens
+ * them.
+ */
+function media(sources) {
+  const pictures = [];
+  const videos = [];
+  const others = [];
+  for (const src of sources) {
+    const kind = kindOf(src);
+    const shown = reachable(src) || !/^https?:/i.test(src);
+    if (kind === "image" && shown && pictures.length < MOST_PICTURES) {
+      pictures.push({ src, alt: nameOf(src) });
+    } else if (kind === "video" && shown && videos.length < MOST_VIDEOS) {
+      videos.push({ type: "video", src, caption: nameOf(src), loop: true });
+    } else if (others.length < MOST_OTHERS) {
+      const open = /^https?:/i.test(src) ? { url: src } : { path: src };
+      others.push({ text: nameOf(src), detail: kind ?? "file", action: "harlo.open", args: open });
+    }
+  }
+  /** @type {HarloPart[]} */
+  const parts = [];
+  if (pictures.length === 1) parts.push({ type: "image", ...pictures[0] });
+  else if (pictures.length > 1) parts.push({ type: "gallery", images: pictures });
+  parts.push(...videos);
+  if (others.length) parts.push({ type: "list", items: others });
+  return parts;
+}
+
+/** Keys whose values are never outputs: inputs, logs, bookkeeping. */
+const NOT_OUTPUTS = new Set(["workflow", "workflow_path", "state_file", "out_dir", "args", "params", "prompt", "inputs"]);
+
+/**
+ * The outputs a tool's answer names, in order: ComfyUI addresses, files
+ * with a media type, and ComfyUI's `{filename, subfolder, type}` records.
+ * Where a file is both downloaded and on ComfyUI, the address the panel
+ * can reach wins, then the file.
+ */
+function outputsIn(value, base) {
+  const found = [];
+  const seen = new Set();
+  const add = (src) => {
+    if (src && !seen.has(src)) {
+      seen.add(src);
+      found.push(src);
+    }
+  };
+  const walk = (v, depth) => {
+    if (depth > 8 || v === null || v === undefined) return;
+    if (typeof v === "string") {
+      if (/^https?:\/\//i.test(v)) {
+        if (/\/view\?/.test(v) || kindOf(v)) add(v);
+      } else if (/^(\/|[A-Za-z]:[\\/])/.test(v) && kindOf(v)) {
+        add(v);
+      }
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (const item of v) walk(item, depth + 1);
+      return;
+    }
+    if (typeof v !== "object") return;
+    if (typeof v.url === "string" && typeof v.path === "string") {
+      add(reachable(v.url) ? v.url : v.path);
+      return;
+    }
+    if (typeof v.filename === "string" && base && kindOf(v.filename)) {
+      add(fileUrl(base, v));
+      return;
+    }
+    for (const [key, item] of Object.entries(v)) {
+      if (!NOT_OUTPUTS.has(key)) walk(item, depth + 1);
+    }
+  };
+  walk(value, 0);
+  return found;
+}
+
+/**
+ * How to show `src` from a view drawn for `directory`: a file in that
+ * folder as it is, a file in ComfyUI's own output, input or temp folder
+ * through ComfyUI's address for it (Harlo shows no files elsewhere), and
+ * anything else as it is.
+ */
+function shownAs(src, base, directory) {
+  if (/^https?:/i.test(src) || !base) return src;
+  const path = src.replace(/\\/g, "/");
+  const folder = String(directory ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (folder && path.startsWith(folder + "/")) return src;
+  const m = /^.*\/(output|input|temp)\/(.+)$/.exec(path);
+  if (!m) return src;
+  const parts = m[2].split("/");
+  const filename = parts.pop();
+  return fileUrl(base, { filename, subfolder: parts.join("/"), type: m[1] });
+}
+
+/** A tool's answer as a value: its JSON, even with words after it. */
+function parsed(result) {
+  if (typeof result !== "string") return result;
+  try {
+    return JSON.parse(result);
+  } catch {
+    const from = result.indexOf("{");
+    const to = result.lastIndexOf("}");
+    if (from >= 0 && to > from) {
+      try {
+        return JSON.parse(result.slice(from, to + 1));
+      } catch {
+        // Words, then: shown as they are.
+      }
+    }
+    return { text: result };
+  }
+}
+
+// ---------------------------------------------------------------- panel
+
+harlo.panel("comfyui", async () => {
+  if ((await harlo.settings.get("mode")) === "cloud") return cloudPanel();
+  const base = await address();
+  if (!reachable(base)) return elsewhere(base);
+  let stats;
+  try {
+    stats = await get(base, "/system_stats");
+  } catch (e) {
+    return setup(base, e);
+  }
+  const [queue, history] = await Promise.all([
+    get(base, "/queue").catch(() => null),
+    get(base, `/history?max_items=${RECENT_JOBS}`).catch(() => null),
+  ]);
+  return [...running(stats, queue), ...made(base, history)];
+});
+
+/** ComfyUI's state: its version, the card's memory, the queue and its buttons. */
+function running(stats, queue) {
+  const system = stats?.system ?? {};
+  const device = (stats?.devices ?? [])[0];
+  const busy = queue?.queue_running ?? [];
+  const waiting = queue?.queue_pending ?? [];
+  /** @type {HarloPart[]} */
+  const parts = [{ type: "heading", text: "ComfyUI" }];
+  /** @type {HarloPart[]} */
+  const badges = [{ type: "badge", text: "Running", tone: "good" }];
+  if (system.comfyui_version) badges.push({ type: "badge", text: `ComfyUI ${system.comfyui_version}`, tone: "muted" });
+  if (busy.length) badges.push({ type: "badge", text: "Working", tone: "accent" });
+  if (waiting.length) badges.push({ type: "badge", text: `${waiting.length} waiting`, tone: "warning" });
+  parts.push({ type: "row", children: badges });
+
+  const items = [];
+  if (device) {
+    items.push({ key: "Graphics card", value: cardName(device) });
+  }
+  if (system.ram_total > 0) {
+    items.push({ key: "Memory", value: `${size(system.ram_total - system.ram_free)} of ${size(system.ram_total)} in use` });
+  }
+  if (items.length) parts.push({ type: "keyvalue", items });
+  if (device?.vram_total > 0) {
+    const used = device.vram_total - device.vram_free;
+    parts.push({
+      type: "progress",
+      value: Math.min(Math.max(used / device.vram_total, 0), 1),
+      label: `Graphics memory: ${size(used)} of ${size(device.vram_total)} in use`,
+    });
+  }
+
+  for (const job of busy.slice(0, 2)) {
+    const started = job?.[3]?.create_time;
+    const since = typeof started === "number" ? seconds((Date.now() - started) / 1000) : null;
+    parts.push({ type: "progress", label: `Job ${short(job?.[1])}${since ? ` · ${since}` : ""}` });
+  }
+
+  /** @type {HarloPart[]} */
+  const buttons = [];
+  if (busy.length) buttons.push({ type: "button", label: "Stop the job", action: "cancel", tone: "bad" });
+  if (waiting.length) buttons.push({ type: "button", label: "Clear the waiting", action: "clear", tone: "warning" });
+  buttons.push({ type: "button", label: "Free memory", action: "free" });
+  parts.push({ type: "row", children: buttons });
+  return parts;
+}
+
+/** What ComfyUI made lately: the outputs, newest first, and the jobs. */
+function made(base, history) {
+  const jobs = Object.entries(history ?? {})
+    .map(([id, job]) => ({ id, job }))
+    .sort((a, b) => (b.job?.prompt?.[0] ?? 0) - (a.job?.prompt?.[0] ?? 0));
+  /** @type {HarloPart[]} */
+  const parts = [{ type: "divider" }, { type: "heading", text: "Made lately" }];
+  if (!jobs.length) {
+    parts.push({ type: "empty", text: "Nothing yet. Ask an agent for a picture, a video or a sound." });
+    return parts;
+  }
+  const sources = [];
+  const items = [];
+  for (const { id, job } of jobs) {
+    const files = outputsIn(job?.outputs, base);
+    sources.push(...files);
+    const status = job?.status?.status_str;
+    const kinds = files.map(kindOf);
+    const said = [
+      ["image", "picture", "pictures"],
+      ["video", "video", "videos"],
+      ["audio", "sound", "sounds"],
+    ]
+      .map(([k, one, many]) => [kinds.filter((x) => x === k).length, one, many])
+      .filter(([n]) => n > 0)
+      .map(([n, one, many]) => counted(/** @type {number} */ (n), String(one), String(many)));
+    const took = tookOf(job?.status?.messages);
+    items.push({
+      text: `Job ${short(id)}`,
+      detail: [said.join(", ") || "no files", took].filter(Boolean).join(" · "),
+      badge: status === "success" ? "Done" : status === "error" ? "Failed" : status ?? "",
+      tone: status === "success" ? "good" : status === "error" ? "bad" : "muted",
+      action: "harlo.insert",
+      args: { text: mention(id, files) },
+    });
+  }
+  parts.push(...media(sources));
+  parts.push({ type: "text", text: "Pick a job to name it in your message.", tone: "muted" });
+  parts.push({ type: "list", items });
+  return parts;
+}
+
+/** How long a job took, from ComfyUI's messages about it. */
+function tookOf(messages) {
+  if (!Array.isArray(messages)) return null;
+  const at = (kind) => messages.find((m) => m?.[0] === kind)?.[1]?.timestamp;
+  const start = at("execution_start");
+  const end = at("execution_success") ?? at("execution_error") ?? at("execution_interrupted");
+  return typeof start === "number" && typeof end === "number" ? seconds((end - start) / 1000) : null;
+}
+
+/** Words that name a job and its files in a message. */
+function mention(id, files) {
+  const names = files.map(nameOf);
+  return names.length
+    ? `ComfyUI job ${id} (${names.join(", ")})`
+    : `ComfyUI job ${id}`;
+}
+
+/** The panel when ComfyUI doesn't answer: what to set up, and where. */
+function setup(base, error) {
+  return [
+    { type: "heading", text: "ComfyUI" },
+    { type: "row", children: [{ type: "badge", text: "Not answering", tone: "warning" }] },
+    { type: "text", text: `ComfyUI isn't answering at ${base}.` },
+    {
+      type: "section",
+      title: "Setting it up",
+      children: [
+        {
+          type: "list",
+          items: [
+            { text: "1. Set up comfy-cli", detail: "comfy-cli and comfy-mcp, in the plugin's own folder" },
+            { text: "2. Install ComfyUI, or use one you have", detail: "Installing takes several GB" },
+            { text: "3. Get the starter model", detail: "Z-Image Turbo, about 21 GB" },
+            { text: "4. Start ComfyUI", detail: "It keeps running in the background" },
+          ],
+        },
+        { type: "text", text: `Each is a button on the plugin's page: ${SETTINGS_PAGE}. Or choose Comfy Cloud there.`, tone: "muted" },
+      ],
+    },
+    { type: "row", children: [{ type: "button", label: "Check again", action: "refresh" }] },
+    // (What answered, when something did; not answering says it all.)
+    ...(answered(error) ? [{ type: "text", text: String(error.message), tone: "muted", mono: true }] : []),
+  ];
+}
+
+/** Whether `error` is ComfyUI's address answering wrongly, not silence. */
+function answered(error) {
+  return /^ComfyUI answered/.test(String(error?.message ?? ""));
+}
+
+/** The panel for a ComfyUI on another computer, which it can't reach. */
+function elsewhere(base) {
+  return [
+    { type: "heading", text: "ComfyUI" },
+    { type: "keyvalue", items: [{ key: "Address", value: base }] },
+    {
+      type: "text",
+      text: "Agents use the ComfyUI at this address. The panel shows a ComfyUI on this computer only, on port 8188 or 8000.",
+      tone: "muted",
+    },
+  ];
+}
+
+/** The panel in Comfy Cloud mode. */
+async function cloudPanel() {
+  const key = await harlo.settings.get("key");
+  return [
+    { type: "heading", text: "Comfy Cloud" },
+    {
+      type: "keyvalue",
+      items: [
+        { key: "API key", value: key ? "Filled in" : "Missing", tone: key ? "good" : "bad" },
+        { key: "Server", value: "cloud.comfy.org/mcp" },
+      ],
+    },
+    {
+      type: "text",
+      text: "Agents run jobs on Comfy Cloud. Runs need a Comfy Cloud subscription and are billed to its account.",
+      tone: "muted",
+    },
+    key
+      ? { type: "divider" }
+      : { type: "text", text: `Fill in the API key on the plugin's page: ${SETTINGS_PAGE}.`, tone: "warning" },
+    {
+      type: "row",
+      children: [
+        { type: "button", label: "Open Comfy Cloud", action: "harlo.open", args: { url: "https://cloud.comfy.org" } },
+        { type: "button", label: "API keys", action: "harlo.open", args: { url: "https://platform.comfy.org/profile/api-keys" } },
+      ],
+    },
+  ];
+}
+
+// ---------------------------------------------------------------- actions
+
+/** Runs `act` on the local ComfyUI, and says how it went. */
+async function onComfy(act, done) {
+  const base = await address();
+  if (!reachable(base)) return { type: "text", text: "The panel can't reach that ComfyUI.", tone: "bad" };
+  try {
+    await act(base);
+    return { type: "text", text: done, tone: "good" };
+  } catch (e) {
+    return { type: "text", text: `ComfyUI didn't: ${e?.message ?? e}`, tone: "bad" };
+  }
+}
+
+harlo.action("refresh", async () => undefined);
+harlo.action("cancel", () => onComfy((base) => post(base, "/interrupt"), "Stopped the job."));
+harlo.action("clear", () => onComfy((base) => post(base, "/queue", { clear: true }), "Cleared the waiting jobs."));
+harlo.action("free", () =>
+  onComfy((base) => post(base, "/free", { unload_models: true, free_memory: true }), "Freed the models from memory."),
+);
+
+// ---------------------------------------------------------------- calls
+
+/** A run's status as a badge. */
+function statusBadge(value) {
+  if (value?.timed_out) return { type: "badge", text: "Still running", tone: "warning" };
+  const status = String(value?.status ?? value?.state ?? value?.job_status ?? "").toLowerCase();
+  if (!status) return null;
+  const tone = /complete|success|done|finished/.test(status)
+    ? "good"
+    : /fail|error|cancel|interrupt/.test(status)
+      ? "bad"
+      : "accent";
+  const words = { completed: "Done", success: "Done", queued: "Queued", pending: "Queued", running: "Running", in_progress: "Running", failed: "Failed", error: "Failed", cancelled: "Cancelled" };
+  return { type: "badge", text: words[status] ?? status, tone };
+}
+
+/** Why a run failed, when its answer says. */
+function failure(value) {
+  const e = value?.error;
+  if (typeof e === "string") return e;
+  if (e && typeof e === "object") return e.exception_message ?? e.message ?? e.code ?? null;
+  return value?.exception_message ?? null;
+}
+
+/** The view under a call of one of ComfyUI's tools. */
+async function callView({ tool, result }, context) {
+  const value = parsed(result);
+  const base = (await harlo.settings.get("mode")) === "cloud" ? null : await address();
+  /** @type {HarloPart[]} */
+  const badges = [];
+  const badge = statusBadge(value);
+  if (badge) badges.push(badge);
+  const took = seconds(value?.elapsed_seconds);
+  if (took) badges.push({ type: "badge", text: took, tone: "muted" });
+  const id = value?.prompt_id ?? value?.job_id ?? value?.id;
+  if (typeof id === "string" && id) badges.push({ type: "badge", text: `Job ${short(id)}`, tone: "muted" });
+  /** @type {HarloPart[]} */
+  const parts = [];
+  if (badges.length) parts.push({ type: "row", children: badges });
+  const why = failure(value);
+  if (why) parts.push({ type: "text", text: String(why), tone: "bad" });
+  if (Array.isArray(value?.jobs)) {
+    parts.push({
+      type: "list",
+      items: value.jobs.slice(0, 20).map((job) => ({
+        text: `Job ${short(job?.prompt_id ?? job?.id)}`,
+        badge: String(job?.status ?? ""),
+        tone: "muted",
+      })),
+    });
+  }
+  const directory = context?.directory ?? context?.session?.directory;
+  parts.push(...media(outputsIn(value, base).map((src) => shownAs(src, base, directory))));
+  if (!parts.length) return [];
+  if (tool.startsWith("comfycloud.") && /get_output$/.test(tool)) {
+    parts.push({ type: "text", text: "Comfy Cloud's links last a short while: the agent saves the files with the command it gave.", tone: "muted" });
+  }
+  return parts;
+}
+
+for (const tool of [
+  "comfyui.run_workflow",
+  "comfyui.run_template",
+  "comfyui.generate_image",
+  "comfyui.partner_generate",
+  "comfyui.job",
+  "comfyui.fetch_outputs",
+  "comfycloud.run_template",
+  "comfycloud.wait_for_job",
+  "comfycloud.get_job_status",
+  "comfycloud.get_output",
+]) {
+  harlo.render(tool, callView);
+}
