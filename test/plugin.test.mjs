@@ -348,9 +348,11 @@ test("a download started in the background is followed, and its call says where 
     p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d1", "a.safetensors", 4.1e9) }),
     p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d2", "b.safetensors", null) }),
   ]);
-  const said = JSON.stringify(views[0]);
-  assert.ok(said.includes("Downloading"), said);
-  assert.ok(said.includes("a.safetensors · 4.1 GB · its progress shows in the ComfyUI panel"), said);
+  // Its name once, with a badge that stays true once the download ends.
+  const [item] = views[0].find((x) => x.type === "list").items;
+  same([item.text, item.detail, item.badge], ["a.safetensors", "4.1 GB · progress in the ComfyUI panel", "Started"]);
+  assert.equal(JSON.stringify(views[0]).split("a.safetensors").length - 1, 1, "the file named once");
+  assert.equal(views[1].find((x) => x.type === "list").items[0].detail, "progress in the ComfyUI panel");
   same(p.kept.downloads.map((d) => [d.id, d.file, d.folder]).sort(), [["d1", "a.safetensors", "/c/models/vae"], ["d2", "b.safetensors", "/c/models/vae"]]);
   // A download that already ended, or a waited one, isn't followed.
   const done = await p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: { download_id: "d3", status: "completed" } });
@@ -374,8 +376,9 @@ test("the panel shows each download's progress with a Stop, then how it ended", 
   const bar = all.find((x) => x.type === "progress" && x.label?.startsWith("wan.safetensors"));
   assert.equal(bar.label, "wan.safetensors · 1.5 GB of 6.0 GB");
   assert.equal(bar.value, 0.25);
-  const stop = all.find((x) => x.type === "button" && x.action === "stop_download");
-  same(stop.args, { id: "d1" });
+  // Stop is the bar's own quiet button, not a button of its own beneath it.
+  same([bar.action, bar.args, bar.button], ["stop_download", { id: "d1" }, "Stop"]);
+  assert.ok(!all.some((x) => x.type === "button" && x.action === "stop_download"));
   const failed = all.find((x) => x.type === "list" && x.items[0].text === "gone.safetensors").items[0];
   same([failed.badge, failed.tone, failed.detail], ["Failed", "bad", "HTTP 404"]);
   // It finishes; the ended ones are asked about no more.
@@ -423,7 +426,7 @@ test("Stop cancels a download through comfy-mcp, and the panel says it stopped",
   same(p.called.at(-1), { tool: "comfyui.download", args: { action: "cancel", download_id: "d1" } });
   const all = parts(await p.panel.comfyui({ directory: "/w" }));
   assert.equal(all.find((x) => x.type === "list" && x.items[0].text === "big.safetensors").items[0].badge, "Stopped");
-  assert.ok(!all.some((x) => x.type === "button" && x.action === "stop_download"));
+  assert.ok(!all.some((x) => x.action === "stop_download"));
 });
 
 test("Made lately shows the newest picture large, even beside older ones", async () => {

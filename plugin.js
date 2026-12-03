@@ -354,8 +354,7 @@ async function downloading() {
     const got = Number(s.completed_bytes) || 0;
     const share = total > 0 ? Math.min(Math.max(got / total, 0), 1) : undefined;
     const amount = total > 0 ? `${size(got)} of ${size(total)}` : got > 0 ? size(got) : "starting";
-    shown.push({ type: "progress", value: share, label: `${file} · ${amount}` });
-    shown.push({ type: "row", children: [{ type: "button", label: `Stop ${file}`, tone: "bad", action: "stop_download", args: { id: entry.id } }] });
+    shown.push({ type: "progress", value: share, label: `${file} · ${amount}`, action: "stop_download", args: { id: entry.id }, button: "Stop" });
   }
   if (changed) await harlo.storage.set("downloads", keep);
   // Those that ended lately, newest first: a few, and how many more.
@@ -657,7 +656,9 @@ function failure(value) {
 
 /**
  * The view under a call of `download_model` that started a download in
- * the background: it's followed in the panel, and the view says so.
+ * the background: it's followed in the panel, and the view says where.
+ * (A call's view stays as it was drawn, so it says the download started,
+ * which stays true; how it goes and how it ended show in the panel.)
  */
 async function startedView(value) {
   // (A call that waited and ran out of time carries the status inside.)
@@ -667,14 +668,8 @@ async function startedView(value) {
   const folder = dest.replace(/[\\/][^\\/]*$/, "");
   const total = Number(status.total_bytes) || null;
   await follow({ id: String(value.download_id), file, folder, total, at: Date.now() });
-  const amount = total ? ` · ${size(total)}` : "";
-  return [{
-    type: "row",
-    children: [
-      { type: "badge", text: "Downloading", tone: "accent" },
-      { type: "text", text: `${file}${amount} · its progress shows in the ComfyUI panel`, tone: "muted" },
-    ],
-  }];
+  const detail = [total ? size(total) : "", "progress in the ComfyUI panel"].filter(Boolean).join(" · ");
+  return [{ type: "list", items: [{ text: file, detail, badge: "Started", tone: "muted" }] }];
 }
 
 /** The view under a call of one of ComfyUI's tools. */

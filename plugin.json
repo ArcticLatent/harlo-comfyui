@@ -2,7 +2,7 @@
   "name": "comfyui",
   "title": "ComfyUI",
   "description": "Make pictures, videos and sound with ComfyUI, on this computer or on Comfy Cloud: agents run workflows and templates, and a panel shows the queue, the graphics card and what was made.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "minHarlo": "2.2.0",
   "mcp": {
     "comfyui": {
