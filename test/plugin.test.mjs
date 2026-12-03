@@ -13,9 +13,11 @@ const manifest = JSON.parse(readFileSync(new URL("../plugin.json", import.meta.u
  * plugin.js loaded with `settings`, ComfyUI answering `routes` (path -> JSON or a function), and
  * `heads` (address -> headers) answering HEAD requests elsewhere.
  */
-function load({ settings = {}, routes = {}, heads = {} } = {}) {
+function load({ settings = {}, routes = {}, heads = {}, downloads = {} } = {}) {
   const registered = { panel: {}, action: {}, render: {}, describe: {} };
   const asked = [];
+  const kept = {};
+  const called = [];
   const harlo = {
     panel: (name, fn) => (registered.panel[name] = fn),
     action: (name, fn) => (registered.action[name] = fn),
@@ -40,10 +42,22 @@ function load({ settings = {}, routes = {}, heads = {} } = {}) {
       const body = JSON.stringify(answer ?? {});
       return { status: 200, ok: true, url, headers: {}, body, truncated: false, text: () => body, json: () => JSON.parse(body) };
     },
-    storage: { get: async () => null, set: async () => null, delete: async () => null },
+    storage: {
+      get: async (key) => (key in kept ? JSON.parse(JSON.stringify(kept[key])) : null),
+      set: async (key, value) => ((kept[key] = JSON.parse(JSON.stringify(value))), null),
+      delete: async (key) => (delete kept[key], null),
+    },
+    // comfy-mcp's download tool, answering from `downloads` (id -> status, or a function).
+    mcp: async (tool, args) => {
+      called.push({ tool, args });
+      if (!(manifest.permissions.mcp ?? []).includes(tool)) throw new Error(`This plugin isn't allowed harlo.mcp("${tool}")`);
+      const answer = downloads[args.download_id];
+      if (answer === undefined) throw new Error("no such download");
+      return typeof answer === "function" ? answer(args) : { download_id: args.download_id, ...answer };
+    },
   };
   vm.runInNewContext(code, { harlo, console });
-  return { ...registered, asked };
+  return { ...registered, asked, kept, called };
 }
 
 /** Equal as JSON (the code's values come from another context). */
@@ -112,10 +126,12 @@ test("the panel shows ComfyUI's card, queue and what it made, newest first", asy
   assert.ok(said.includes("Job cccccccc"));
   const buttons = all.filter((x) => x.type === "button").map((x) => x.action);
   same(buttons, ["cancel", "clear", "free"]);
-  const picture = all.find((x) => x.type === "image");
-  assert.equal(picture.src, "http://127.0.0.1:8188/view?filename=fox_00001_.png&subfolder=&type=output");
+  // The newest output large, the older ones small.
   const video = all.find((x) => x.type === "video");
   assert.equal(video.src, "http://127.0.0.1:8188/view?filename=clip_00001_.mp4&subfolder=video&type=output");
+  assert.ok(!all.some((x) => x.type === "image"), "the older picture isn't large");
+  const older = all.find((x) => x.type === "gallery");
+  assert.equal(older.images[0].src, "http://127.0.0.1:8188/view?filename=fox_00001_.png&subfolder=&type=output");
   const jobs = all.filter((x) => x.type === "list").at(-1).items;
   same(jobs.map((j) => j.text), ["Job bbbbbbbb", "Job aaaaaaaa"]);
   assert.equal(jobs[0].detail, "1 video, 1 sound");
@@ -277,9 +293,9 @@ test("a model download asks with the file, where it goes, how big and where from
     wants: "download a model into ComfyUI",
     details: [
       { key: "File", value: "DreamShaperXL_Turbo.safetensors" },
-      { key: "Into", value: "/srv/ComfyUI/models/checkpoints" },
+      { key: "Into", value: "ComfyUI models/checkpoints", full: "/srv/ComfyUI/models/checkpoints" },
       { key: "Size", value: "6.9 GB" },
-      { key: "From", value: "huggingface.co/Lykon/dreamshaper-xl-turbo/resolve/main/DreamShaperXL_Turbo.safetensors" },
+      { key: "From", value: "Hugging Face · Lykon/dreamshaper-xl-turbo · main", full: DREAMSHAPER },
     ],
   });
   // The size is asked for, not the file: the redirect isn't followed.
@@ -297,10 +313,21 @@ test("without ComfyUI or a size, a download still says the file and where it goe
     wants: "download a model into ComfyUI",
     details: [
       { key: "File", value: "lora.safetensors" },
-      { key: "Into", value: "ComfyUI's models/loras" },
-      { key: "From", value: "example.com/lora.safetensors" },
+      { key: "Into", value: "ComfyUI models/loras" },
+      { key: "From", value: "example.com", full: "https://example.com/lora.safetensors" },
     ],
   });
+});
+
+test("a download from a pinned commit names it short", async () => {
+  const { describe } = load();
+  const url = "https://huggingface.co/Comfy-Org/flux2-klein/resolve/0123456789abcdef0123456789abcdef01234567/vae/flux2-vae.safetensors";
+  const said = await describe["comfyui.download_model"]({
+    tool: "comfyui.download_model",
+    args: { url, relative_path: "models/vae" },
+  });
+  const from = said.details.find((d) => d.key === "From");
+  same(from, { key: "From", value: "Hugging Face · Comfy-Org/flux2-klein · 0123456", full: url });
 });
 
 test("waiting on a download says which one", async () => {
@@ -311,5 +338,112 @@ test("waiting on a download says which one", async () => {
   });
   assert.equal(said.wants, "wait for a model download");
   assert.equal(said.details[0].value, "cf0f88e7aef5");
+});
+
+const started = (id, file, total) => ({ download_id: id, dest: `/c/models/vae/${file}`, total_bytes: total, status: "starting" });
+
+test("a download started in the background is followed, and its call says where to watch it", async () => {
+  const p = load();
+  const views = await Promise.all([
+    p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d1", "a.safetensors", 4.1e9) }),
+    p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d2", "b.safetensors", null) }),
+  ]);
+  const said = JSON.stringify(views[0]);
+  assert.ok(said.includes("Downloading"), said);
+  assert.ok(said.includes("a.safetensors · 4.1 GB · its progress shows in the ComfyUI panel"), said);
+  same(p.kept.downloads.map((d) => [d.id, d.file, d.folder]).sort(), [["d1", "a.safetensors", "/c/models/vae"], ["d2", "b.safetensors", "/c/models/vae"]]);
+  // A download that already ended, or a waited one, isn't followed.
+  const done = await p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: { download_id: "d3", status: "completed" } });
+  assert.ok(JSON.stringify(done).includes("Done"));
+  assert.equal(p.kept.downloads.length, 2);
+});
+
+test("the panel shows each download's progress with a Stop, then how it ended", async () => {
+  let status = { status: "running", completed_bytes: 1.5e9, total_bytes: 6e9 };
+  const p = load({
+    routes: { "/system_stats": stats, "/queue": {}, "/history": {} },
+    downloads: { d1: () => ({ download_id: "d1", ...status }), d2: { status: "failed", error: "HTTP 404" } },
+  });
+  await p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d1", "wan.safetensors", 6e9) });
+  await p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d2", "gone.safetensors", null) });
+  let view = await p.panel.comfyui({ directory: "/w" });
+  withinLimits(view);
+  let all = parts(view);
+  const heading = all.find((x) => x.type === "heading" && /^Download/.test(x.text));
+  assert.equal(heading.text, "Downloading 1 model");
+  const bar = all.find((x) => x.type === "progress" && x.label?.startsWith("wan.safetensors"));
+  assert.equal(bar.label, "wan.safetensors · 1.5 GB of 6.0 GB");
+  assert.equal(bar.value, 0.25);
+  const stop = all.find((x) => x.type === "button" && x.action === "stop_download");
+  same(stop.args, { id: "d1" });
+  const failed = all.find((x) => x.type === "list" && x.items[0].text === "gone.safetensors").items[0];
+  same([failed.badge, failed.tone, failed.detail], ["Failed", "bad", "HTTP 404"]);
+  // It finishes; the ended ones are asked about no more.
+  status = { status: "completed", completed_bytes: 6e9, total_bytes: 6e9 };
+  view = await p.panel.comfyui({ directory: "/w" });
+  all = parts(view);
+  assert.equal(all.find((x) => x.type === "heading" && /^Download/.test(x.text)).text, "Downloads");
+  const done = all.find((x) => x.type === "list" && x.items[0].text === "wan.safetensors").items[0];
+  same([done.badge, done.detail], ["Done", "6.0 GB · in /c/models/vae"]);
+  const asks = p.called.length;
+  await p.panel.comfyui({ directory: "/w" });
+  assert.equal(p.called.length, asks, "nothing asked once both ended");
+});
+
+test("ended downloads say ComfyUI's folder and their size, a few newest first and the rest counted", async () => {
+  const ids = ["e1", "e2", "e3", "e4", "e5"];
+  const downloads = Object.fromEntries(ids.map((id) => [id, { status: "completed", completed_bytes: id === "e5" ? 0 : 2e9, total_bytes: null }]));
+  const p = load({ routes: { "/system_stats": stats, "/queue": {}, "/history": {} }, downloads });
+  for (const id of ids) {
+    await p.render["comfyui.download_model"]({
+      tool: "comfyui.download_model", args: {},
+      result: { download_id: id, dest: `/s/ComfyUI/models/vae/${id}.safetensors`, total_bytes: null, status: "starting" },
+    });
+  }
+  const all = parts(await p.panel.comfyui({ directory: "/w" }));
+  const lists = all.filter((x) => x.type === "list" && x.items.some((i) => /^e\d/.test(i.text)));
+  assert.equal(lists.length, 1, "one list");
+  assert.equal(lists[0].items.length, 3);
+  const said = Object.fromEntries(lists[0].items.map((i) => [i.text, i.detail]));
+  assert.ok(Object.values(said).every((d) => !d.includes("?")), JSON.stringify(said));
+  for (const [file, detail] of Object.entries(said)) {
+    assert.equal(detail, file === "e5.safetensors" ? "in ComfyUI models/vae" : "2.0 GB · in ComfyUI models/vae");
+  }
+  assert.ok(all.some((x) => x.type === "text" && x.text === "2 more ended in the last 10 minutes."));
+});
+
+test("Stop cancels a download through comfy-mcp, and the panel says it stopped", async () => {
+  const p = load({
+    routes: { "/system_stats": stats, "/queue": {}, "/history": {} },
+    downloads: { d1: (args) => (args.action === "cancel" ? { cancelled: true, status: "cancelled" } : { status: "running", completed_bytes: 1, total_bytes: 2 }) },
+  });
+  await p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d1", "big.safetensors", 2) });
+  const said = await p.action.stop_download({ id: "d1" });
+  same(said, { type: "text", text: "Stopped big.safetensors; its partial file is removed.", tone: "good" });
+  same(p.called.at(-1), { tool: "comfyui.download", args: { action: "cancel", download_id: "d1" } });
+  const all = parts(await p.panel.comfyui({ directory: "/w" }));
+  assert.equal(all.find((x) => x.type === "list" && x.items[0].text === "big.safetensors").items[0].badge, "Stopped");
+  assert.ok(!all.some((x) => x.type === "button" && x.action === "stop_download"));
+});
+
+test("Made lately shows the newest picture large, even beside older ones", async () => {
+  const two = {
+    "aaaaaaaa-1": { prompt: [0, "aaaaaaaa-1", {}, {}, []], outputs: { 9: { images: [{ filename: "old.png", subfolder: "", type: "output" }] } }, status: { status_str: "success" } },
+    "bbbbbbbb-2": { prompt: [1, "bbbbbbbb-2", {}, {}, []], outputs: { 9: { images: [{ filename: "new.png", subfolder: "", type: "output" }] } }, status: { status_str: "success" } },
+    "cccccccc-0": { prompt: [-1, "cccccccc-0", {}, {}, []], outputs: { 9: { images: [{ filename: "clip.mp4", subfolder: "", type: "output" }] } }, status: { status_str: "success" } },
+  };
+  const all = parts(await load({ routes: { "/system_stats": stats, "/queue": {}, "/history": two } }).panel.comfyui({ directory: "/w" }));
+  assert.match(all.find((x) => x.type === "image").src, /filename=new\.png/);
+  same(all.find((x) => x.type === "gallery").images.map((i) => i.alt), ["old.png"]);
+  assert.ok(!all.some((x) => x.type === "video"), "an older video is a file to open");
+  assert.ok(all.some((x) => x.type === "list" && x.items.some((i) => i.text === "clip.mp4")));
+});
+
+test("a panel that can't ask about a download says so, and the rest still shows", async () => {
+  const p = load({ routes: { "/system_stats": stats, "/queue": {}, "/history": {} } });
+  await p.render["comfyui.download_model"]({ tool: "comfyui.download_model", args: {}, result: started("d9", "x.safetensors", 1e9) });
+  const all = parts(await p.panel.comfyui({ directory: "/w" }));
+  assert.ok(all.some((x) => x.type === "progress" && x.label === "x.safetensors · can't check on it now"));
+  assert.ok(all.some((x) => x.type === "heading" && x.text === "Made lately"));
 });
 

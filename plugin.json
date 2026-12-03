@@ -2,7 +2,7 @@
   "name": "comfyui",
   "title": "ComfyUI",
   "description": "Make pictures, videos and sound with ComfyUI, on this computer or on Comfy Cloud: agents run workflows and templates, and a panel shows the queue, the graphics card and what was made.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minHarlo": "2.2.0",
   "mcp": {
     "comfyui": {
@@ -35,6 +35,10 @@
     {
       "key": "url", "label": "ComfyUI's address", "default": "http://127.0.0.1:8188", "when": { "mode": "local" },
       "description": "Where ComfyUI listens. The panel reaches it on this computer, on port 8188 or 8000."
+    },
+    {
+      "key": "askDownloads", "label": "Ask before each model download", "type": "toggle", "default": false, "when": { "mode": "local" },
+      "description": "A card names the file, where it goes, its size and where it comes from, and the download waits for your answer. Off, agents download what they need. For every session on this server."
     },
     {
       "key": "key", "label": "Comfy API key", "secret": true,
@@ -135,6 +139,9 @@
   "panels": [
     { "name": "comfyui", "title": "ComfyUI", "icon": "images", "refresh": 3 }
   ],
+  "rules": [
+    { "action": "comfyui_download_model", "resource": "*", "effect": "ask", "when": { "askDownloads": true } }
+  ],
   "renders": [
     "comfyui.download_model",
     "comfyui.download",
@@ -150,6 +157,7 @@
     "comfycloud.get_output"
   ],
   "permissions": {
-    "network": ["127.0.0.1:8188", "localhost:8188", "127.0.0.1:8000", "localhost:8000", "huggingface.co"]
+    "network": ["127.0.0.1:8188", "localhost:8188", "127.0.0.1:8000", "localhost:8000", "huggingface.co"],
+    "mcp": ["comfyui.download"]
   }
 }

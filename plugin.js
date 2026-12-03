@@ -21,6 +21,15 @@ const MOST_OTHERS = 8;
 /** Jobs the panel lists. */
 const RECENT_JOBS = 8;
 
+/** The most downloads the panel follows; a new one replaces the oldest. */
+const FOLLOWED = 12;
+
+/**
+ * How long a finished, failed or stopped download stays in the panel, in
+ * milliseconds: long enough to be seen after a turn ends.
+ */
+const KEPT_FOR = 10 * 60 * 1000;
+
 // ---------------------------------------------------------------- ComfyUI
 
 /** The address ComfyUI listens at, without a trailing slash. */
@@ -137,7 +146,7 @@ function cardName(device) {
  * gallery, videos one under another, and the rest as a list that opens
  * them.
  */
-function media(sources) {
+function media(sources, { small = false } = {}) {
   const pictures = [];
   const videos = [];
   const others = [];
@@ -146,7 +155,7 @@ function media(sources) {
     const shown = reachable(src) || !/^https?:/i.test(src);
     if (kind === "image" && shown && pictures.length < MOST_PICTURES) {
       pictures.push({ src, alt: nameOf(src) });
-    } else if (kind === "video" && shown && videos.length < MOST_VIDEOS) {
+    } else if (kind === "video" && shown && !small && videos.length < MOST_VIDEOS) {
       videos.push({ type: "video", src, caption: nameOf(src), loop: true });
     } else if (others.length < MOST_OTHERS) {
       const open = /^https?:/i.test(src) ? { url: src } : { path: src };
@@ -155,8 +164,8 @@ function media(sources) {
   }
   /** @type {HarloPart[]} */
   const parts = [];
-  if (pictures.length === 1) parts.push({ type: "image", ...pictures[0] });
-  else if (pictures.length > 1) parts.push({ type: "gallery", images: pictures });
+  if (pictures.length === 1 && !small) parts.push({ type: "image", ...pictures[0] });
+  else if (pictures.length) parts.push({ type: "gallery", images: pictures });
   parts.push(...videos);
   if (others.length) parts.push({ type: "list", items: others });
   return parts;
@@ -248,6 +257,138 @@ function parsed(result) {
   }
 }
 
+// ---------------------------------------------------------------- downloads
+
+/** The downloads the panel follows, oldest first, as kept in storage. */
+async function followed() {
+  const kept = await harlo.storage.get("downloads");
+  return Array.isArray(kept) ? kept : [];
+}
+
+/**
+ * Follows the download a call of `download_model` started, so the panel
+ * shows it. Calls run side by side and each writes the whole list, so a
+ * write another call overwrote is made again.
+ */
+async function follow(entry) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const kept = await followed();
+    if (kept.some((d) => d.id === entry.id)) return;
+    await harlo.storage.set("downloads", [...kept.filter((d) => d.id !== entry.id), entry].slice(-FOLLOWED));
+  }
+}
+
+/** What comfy-cli says of download `id`; null when it can't be asked. */
+async function statusOf(id) {
+  try {
+    return await harlo.mcp("comfyui.download", { action: "status", download_id: id });
+  } catch {
+    return null;
+  }
+}
+
+/** The most downloads that ended lately the panel lists; the rest are counted. */
+const ENDED_SHOWN = 3;
+
+/** A folder as ComfyUI's own (`ComfyUI models/vae`), or as it is when it isn't in one. */
+function comfyFolder(path) {
+  const m = /[\\/]ComfyUI[\\/](.+)$/.exec(String(path ?? ""));
+  return m ? `ComfyUI ${m[1].replace(/\\/g, "/")}` : String(path ?? "");
+}
+
+/** Whether a download's status says it's over. */
+function over(status) {
+  return /^(completed|failed|error|cancel)/.test(String(status ?? ""));
+}
+
+/**
+ * The downloads section: each one running with its progress and a Stop,
+ * and those that ended in the last minutes with how they ended.
+ */
+async function downloading() {
+  const kept = await followed();
+  if (!kept.length) return [];
+  const now = Date.now();
+  const seen = await Promise.all(kept.map(async (d) => ({ d, s: d.ended ? null : await statusOf(d.id) })));
+  /** @type {HarloPart[]} */
+  const shown = [];
+  const ended = [];
+  const keep = [];
+  let changed = false;
+  for (const { d, s } of seen) {
+    let entry = d;
+    if (s && over(s.status) && !d.ended) {
+      const total = Number(s.total_bytes) || Number(s.completed_bytes) || d.total || null;
+      entry = { ...d, ended: now, total, outcome: String(s.status), error: s.error ? String(s.error) : null };
+      changed = true;
+    }
+    if (entry.ended && now - entry.ended > KEPT_FOR) {
+      changed = true;
+      continue;
+    }
+    keep.push(entry);
+    const file = entry.file || "a model";
+    if (entry.ended) {
+      const outcome = String(entry.outcome ?? "");
+      const done = /^completed/.test(outcome);
+      const stopped = /^cancel/.test(outcome);
+      const where = entry.folder ? `in ${comfyFolder(entry.folder)}` : "";
+      ended.push({
+        at: entry.ended,
+        item: {
+          text: file,
+          detail: done
+            ? [entry.total > 0 ? size(entry.total) : "", where].filter(Boolean).join(" · ")
+            : entry.error || where,
+          badge: done ? "Done" : stopped ? "Stopped" : "Failed",
+          tone: done ? "good" : stopped ? "muted" : "bad",
+        },
+      });
+      continue;
+    }
+    if (!s) {
+      shown.push({ type: "progress", label: `${file} · can't check on it now` });
+      continue;
+    }
+    const total = Number(s.total_bytes) || Number(entry.total) || 0;
+    const got = Number(s.completed_bytes) || 0;
+    const share = total > 0 ? Math.min(Math.max(got / total, 0), 1) : undefined;
+    const amount = total > 0 ? `${size(got)} of ${size(total)}` : got > 0 ? size(got) : "starting";
+    shown.push({ type: "progress", value: share, label: `${file} · ${amount}` });
+    shown.push({ type: "row", children: [{ type: "button", label: `Stop ${file}`, tone: "bad", action: "stop_download", args: { id: entry.id } }] });
+  }
+  if (changed) await harlo.storage.set("downloads", keep);
+  // Those that ended lately, newest first: a few, and how many more.
+  ended.sort((a, b) => b.at - a.at);
+  if (ended.length) shown.push({ type: "list", items: ended.slice(0, ENDED_SHOWN).map((e) => e.item) });
+  if (ended.length > ENDED_SHOWN) {
+    shown.push({ type: "text", text: `${counted(ended.length - ENDED_SHOWN, "more", "more")} ended in the last ${KEPT_FOR / 60000} minutes.`, tone: "muted" });
+  }
+  if (!shown.length) return [];
+  const running = keep.filter((d) => !d.ended).length;
+  return [
+    { type: "divider" },
+    { type: "heading", text: running ? `Downloading ${counted(running, "model", "models")}` : "Downloads" },
+    ...shown,
+  ];
+}
+
+harlo.action("stop_download", async (args) => {
+  const kept = await followed();
+  const entry = kept.find((d) => d.id === args?.id);
+  if (!entry) return { type: "text", text: "That download isn't followed any more.", tone: "muted" };
+  try {
+    const said = await harlo.mcp("comfyui.download", { action: "cancel", download_id: entry.id });
+    if (said?.cancelled === false) {
+      return { type: "text", text: `${entry.file} wasn't stopped: ${said?.note ?? said?.status ?? "it had ended"}.`, tone: "warning" };
+    }
+    await harlo.storage.set("downloads", kept.map((d) => (d.id === entry.id ? { ...d, ended: Date.now(), outcome: "cancelled" } : d)));
+    return { type: "text", text: `Stopped ${entry.file}; its partial file is removed.`, tone: "good" };
+  } catch (e) {
+    return { type: "text", text: `${entry.file} couldn't be stopped: ${e?.message ?? e}`, tone: "bad" };
+  }
+});
+
 // ---------------------------------------------------------------- panel
 
 harlo.panel("comfyui", async () => {
@@ -260,11 +401,12 @@ harlo.panel("comfyui", async () => {
   } catch (e) {
     return setup(base, e);
   }
-  const [queue, history] = await Promise.all([
+  const [queue, history, downloads] = await Promise.all([
     get(base, "/queue").catch(() => null),
     get(base, `/history?max_items=${RECENT_JOBS}`).catch(() => null),
+    downloading(),
   ]);
-  return [...running(stats, queue), ...made(base, history)];
+  return [...running(stats, queue), ...downloads, ...made(base, history)];
 });
 
 /** ComfyUI's state: its version, the card's memory, the queue and its buttons. */
@@ -314,6 +456,25 @@ function running(stats, queue) {
   return parts;
 }
 
+/**
+ * Outputs `sources`, newest first, as the panel's Made lately shows them: the newest
+ * picture or video large, the rest small, pictures as thumbnails and
+ * videos and sounds as files to open.
+ */
+function lately(sources) {
+  const lead = sources.findIndex((src) => {
+    const kind = kindOf(src);
+    return (kind === "image" || kind === "video") && (reachable(src) || !/^https?:/i.test(src));
+  });
+  if (lead < 0) return media(sources, { small: true });
+  const src = sources[lead];
+  /** @type {HarloPart} */
+  const large = kindOf(src) === "image"
+    ? { type: "image", src, alt: nameOf(src) }
+    : { type: "video", src, caption: nameOf(src), loop: true };
+  return [large, ...media(sources.filter((_, i) => i !== lead), { small: true })];
+}
+
 /** What ComfyUI made lately: the outputs, newest first, and the jobs. */
 function made(base, history) {
   const jobs = Object.entries(history ?? {})
@@ -350,7 +511,7 @@ function made(base, history) {
       args: { text: mention(id, files) },
     });
   }
-  parts.push(...media(sources));
+  parts.push(...lately(sources));
   parts.push({ type: "text", text: "Pick a job to name it in your message.", tone: "muted" });
   parts.push({ type: "list", items });
   return parts;
@@ -494,9 +655,35 @@ function failure(value) {
   return value?.exception_message ?? null;
 }
 
+/**
+ * The view under a call of `download_model` that started a download in
+ * the background: it's followed in the panel, and the view says so.
+ */
+async function startedView(value) {
+  // (A call that waited and ran out of time carries the status inside.)
+  const status = value.timed_out && value.status && typeof value.status === "object" ? value.status : value;
+  const dest = String(status.dest ?? value.dest ?? "");
+  const file = nameOf(dest) || "the model";
+  const folder = dest.replace(/[\\/][^\\/]*$/, "");
+  const total = Number(status.total_bytes) || null;
+  await follow({ id: String(value.download_id), file, folder, total, at: Date.now() });
+  const amount = total ? ` · ${size(total)}` : "";
+  return [{
+    type: "row",
+    children: [
+      { type: "badge", text: "Downloading", tone: "accent" },
+      { type: "text", text: `${file}${amount} · its progress shows in the ComfyUI panel`, tone: "muted" },
+    ],
+  }];
+}
+
 /** The view under a call of one of ComfyUI's tools. */
 async function callView({ tool, result }, context) {
   const value = parsed(result);
+  const running = value?.timed_out || !over(value?.status);
+  if (tool === "comfyui.download_model" && value?.download_id && running) {
+    return startedView(value);
+  }
   const base = (await harlo.settings.get("mode")) === "cloud" ? null : await address();
   /** @type {HarloPart[]} */
   const badges = [];
@@ -571,10 +758,19 @@ async function folderIn(relative) {
   }
 }
 
-/** The place a download comes from, shortened: its host and path. */
+/**
+ * The place a download comes from, shortened: a Hugging Face repository
+ * and revision, or else the host. The file is named apart.
+ */
 function fromWhere(url) {
-  const m = /^https?:\/\/([^/?#]+)([^?#]*)/i.exec(String(url ?? ""));
-  return m ? `${m[1]}${m[2]}` : String(url ?? "");
+  const text = String(url ?? "");
+  const hf = /^https:\/\/huggingface\.co\/([^/?#]+\/[^/?#]+)\/(?:resolve|blob)\/([^/?#]+)\//i.exec(text);
+  if (hf) {
+    const revision = /^[0-9a-f]{40}$/i.test(hf[2]) ? hf[2].slice(0, 7) : decodeURIComponent(hf[2]);
+    return `Hugging Face · ${hf[1]} · ${revision}`;
+  }
+  const host = /^https?:\/\/([^/?#]+)/i.exec(text);
+  return host ? host[1] : text;
 }
 
 // What the person is asked to allow, in words: the file, where it goes,
@@ -582,12 +778,14 @@ function fromWhere(url) {
 harlo.describe("comfyui.download_model", async ({ args }) => {
   const relative = typeof args?.relative_path === "string" && args.relative_path ? args.relative_path : "models";
   const [into, bytes] = await Promise.all([folderIn(relative), sizeAt(args?.url)]);
+  // Where it goes, as ComfyUI's own folder; the whole path, to copy.
+  const folder = `ComfyUI ${String(relative).replace(/^\/+/, "")}`;
   const details = [
     { key: "File", value: String(args?.filename || nameOf(String(args?.url ?? "")) || "?") },
-    { key: "Into", value: into },
+    { key: "Into", value: folder, ...(into.startsWith("ComfyUI's ") ? {} : { full: into }) },
   ];
   if (bytes) details.push({ key: "Size", value: size(bytes) });
-  if (args?.url) details.push({ key: "From", value: fromWhere(args.url) });
+  if (args?.url) details.push({ key: "From", value: fromWhere(args.url), full: String(args.url) });
   return { wants: "download a model into ComfyUI", details };
 });
 harlo.describe("comfyui.download", async ({ args }) => {
