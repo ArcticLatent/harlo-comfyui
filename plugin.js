@@ -8,7 +8,7 @@
 const DEFAULT_ADDRESS = "http://127.0.0.1:8188";
 /** Where the panel may reach ComfyUI: plugin.json's `permissions.network`. */
 const REACHABLE = ["127.0.0.1:8188", "localhost:8188", "127.0.0.1:8000", "localhost:8000"];
-const SETTINGS_PAGE = "Settings → Extensions → Plugins → comfyui";
+const SETTINGS_PAGE = "Settings → Plugins → comfyui";
 
 const IMAGE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 const VIDEO = /\.(mp4|webm|mov|mkv|m4v)$/i;
@@ -530,7 +530,78 @@ async function callView({ tool, result }, context) {
   return parts;
 }
 
+// ---------------------------------------------------------------- asks
+
+/** Hosts that say how big a file is when asked for its head. */
+const SIZED = /^https:\/\/huggingface\.co\//i;
+
+/**
+ * How big the file at `url` is, in bytes, when its host says without
+ * sending it; null otherwise. Hugging Face says so on the redirect to
+ * where the file is, which isn't followed.
+ */
+async function sizeAt(url) {
+  if (typeof url !== "string" || !SIZED.test(url)) return null;
+  try {
+    const r = await harlo.fetch(url, { method: "HEAD" });
+    const n = Number(r.headers?.["x-linked-size"]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The folder `relative` (such as `models/checkpoints`) is in the ComfyUI
+ * on this computer, as it says where its models are; its words for it
+ * when it doesn't say.
+ */
+async function folderIn(relative) {
+  const words = `ComfyUI's ${relative}`;
+  const base = (await harlo.settings.get("mode")) === "cloud" ? null : await address();
+  if (!base || !reachable(base)) return words;
+  try {
+    const paths = await get(base, "/internal/folder_paths");
+    const first = (Object.values(paths ?? {}).flat().find((p) => typeof p === "string" && /[\\/]models[\\/]/.test(p)));
+    if (!first) return words;
+    const root = first.replace(/[\\/]models[\\/].*$/, "");
+    return `${root}/${String(relative).replace(/^\/+/, "")}`;
+  } catch {
+    return words;
+  }
+}
+
+/** The place a download comes from, shortened: its host and path. */
+function fromWhere(url) {
+  const m = /^https?:\/\/([^/?#]+)([^?#]*)/i.exec(String(url ?? ""));
+  return m ? `${m[1]}${m[2]}` : String(url ?? "");
+}
+
+// What the person is asked to allow, in words: the file, where it goes,
+// how big it is and where from.
+harlo.describe("comfyui.download_model", async ({ args }) => {
+  const relative = typeof args?.relative_path === "string" && args.relative_path ? args.relative_path : "models";
+  const [into, bytes] = await Promise.all([folderIn(relative), sizeAt(args?.url)]);
+  const details = [
+    { key: "File", value: String(args?.filename || nameOf(String(args?.url ?? "")) || "?") },
+    { key: "Into", value: into },
+  ];
+  if (bytes) details.push({ key: "Size", value: size(bytes) });
+  if (args?.url) details.push({ key: "From", value: fromWhere(args.url) });
+  return { wants: "download a model into ComfyUI", details };
+});
+harlo.describe("comfyui.download", async ({ args }) => {
+  const action = String(args?.action ?? "check");
+  const words = { wait: "wait for a model download", status: "check on a model download", cancel: "stop a model download", list: "list model downloads" };
+  const details = [];
+  if (args?.download_id) details.push({ key: "Download", value: String(args.download_id) });
+  if (args?.timeout_seconds) details.push({ key: "Waits", value: seconds(Number(args.timeout_seconds)) || `${args.timeout_seconds} s` });
+  return { wants: words[action] ?? `${action} a model download`, details };
+});
+
 for (const tool of [
+  "comfyui.download_model",
+  "comfyui.download",
   "comfyui.run_workflow",
   "comfyui.run_template",
   "comfyui.generate_image",

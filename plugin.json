@@ -1,5 +1,6 @@
 {
   "name": "comfyui",
+  "title": "ComfyUI",
   "description": "Make pictures, videos and sound with ComfyUI, on this computer or on Comfy Cloud: agents run workflows and templates, and a panel shows the queue, the graphics card and what was made.",
   "version": "0.1.0",
   "minHarlo": "2.2.0",
@@ -10,6 +11,7 @@
       "environment": {
         "COMFY_BIN": "${data}/venv/bin/comfy",
         "COMFYUI_URL": "${settings.url}",
+        "COMFY_MCP_REMOTE_SHARED_MODELS": "1",
         "COMFY_API_KEY": "${settings.key}"
       },
       "when": { "mode": "local" }
@@ -31,7 +33,7 @@
       ]
     },
     {
-      "key": "url", "label": "ComfyUI's address", "default": "http://127.0.0.1:8188",
+      "key": "url", "label": "ComfyUI's address", "default": "http://127.0.0.1:8188", "when": { "mode": "local" },
       "description": "Where ComfyUI listens. The panel reaches it on this computer, on port 8188 or 8000."
     },
     {
@@ -42,21 +44,30 @@
   "requires": [
     {
       "name": "Python 3.10 or newer", "program": "python3", "version": ["--version"], "min": "3.10",
-      "hint": "Install Python 3 from your system's packages.", "url": "https://www.python.org/downloads/"
+      "hint": "Install Python 3 from your system's packages.", "url": "https://www.python.org/downloads/",
+      "when": { "mode": "local" }
     },
     {
       "name": "comfy-cli", "program": "${data}/venv/bin/comfy", "version": ["--version"], "min": "1.16",
-      "task": "setup", "hint": "Set it up below.", "url": "https://github.com/Comfy-Org/comfy-cli"
+      "task": "setup", "hint": "Set it up below.", "url": "https://github.com/Comfy-Org/comfy-cli",
+      "when": { "mode": "local" }
     },
     {
       "name": "comfy-mcp", "program": "${data}/venv/bin/comfy-mcp",
-      "task": "setup", "hint": "Set it up below.", "url": "https://github.com/Comfy-Org/comfy-mcp"
+      "task": "setup", "hint": "Set it up below.", "url": "https://github.com/Comfy-Org/comfy-mcp",
+      "when": { "mode": "local" }
+    },
+    {
+      "name": "ComfyUI", "program": "${data}/ComfyUI/main.py", "file": true,
+      "task": "install", "hint": "Install it below, or use one you have.", "url": "https://github.com/comfyanonymous/ComfyUI",
+      "when": { "mode": "local" }
     }
   ],
   "tasks": [
     {
       "name": "setup", "label": "Set up comfy-cli",
       "description": "Installs or updates comfy-cli and comfy-mcp from PyPI in the plugin's own folder, and turns comfy-cli's usage reports off.",
+      "when": { "mode": "local" },
       "steps": [
         ["python3", "-m", "venv", "venv"],
         ["venv/bin/python", "-m", "pip", "install", "--upgrade", "pip", "comfy-cli>=1.16", "comfy-mcp"],
@@ -66,6 +77,7 @@
     {
       "name": "install", "label": "Install ComfyUI",
       "description": "Installs ComfyUI in ~/comfy/ComfyUI with PyTorch for your graphics card (several GB), and makes it comfy-cli's default.",
+      "needs": ["comfy-cli"], "when": { "mode": "local" },
       "inputs": [
         {
           "key": "gpu", "label": "Graphics card", "type": "select", "default": "nvidia",
@@ -79,22 +91,26 @@
       ],
       "steps": [
         ["venv/bin/comfy", "--skip-prompt", "--workspace", "${home}/comfy/ComfyUI", "install", "--${input.gpu}"],
-        ["venv/bin/comfy", "--skip-prompt", "set-default", "${home}/comfy/ComfyUI"]
+        ["venv/bin/comfy", "--skip-prompt", "set-default", "${home}/comfy/ComfyUI"],
+        ["ln", "-sfn", "${home}/comfy/ComfyUI", "ComfyUI"]
       ]
     },
     {
       "name": "use", "label": "Use a ComfyUI you have",
       "description": "Makes a ComfyUI already installed on this computer the one agents use.",
+      "needs": ["comfy-cli"], "when": { "mode": "local" },
       "inputs": [
         { "key": "folder", "label": "ComfyUI's folder", "type": "path", "description": "The folder with ComfyUI's main.py." }
       ],
       "steps": [
-        ["venv/bin/comfy", "--skip-prompt", "set-default", "${input.folder}"]
+        ["venv/bin/comfy", "--skip-prompt", "set-default", "${input.folder}"],
+        ["ln", "-sfn", "${input.folder}", "ComfyUI"]
       ]
     },
     {
       "name": "models", "label": "Get the starter model",
       "description": "Downloads Z-Image Turbo (about 21 GB), the model agents make pictures with when no other is asked for. Files already there are kept.",
+      "needs": ["ComfyUI"], "when": { "mode": "local" },
       "steps": [
         ["venv/bin/python", "${plugin}/setup/starter_models.py", "venv/bin/comfy"]
       ]
@@ -102,6 +118,7 @@
     {
       "name": "start", "label": "Start ComfyUI",
       "description": "Starts ComfyUI in the background. It keeps running after Harlo closes; Stop ComfyUI ends it.",
+      "needs": ["ComfyUI"], "when": { "mode": "local" },
       "steps": [
         ["venv/bin/comfy", "--skip-prompt", "launch", "--background"]
       ]
@@ -109,6 +126,7 @@
     {
       "name": "stop", "label": "Stop ComfyUI",
       "description": "Stops the ComfyUI that Start ComfyUI started.",
+      "needs": ["ComfyUI"], "when": { "mode": "local" },
       "steps": [
         ["venv/bin/comfy", "--skip-prompt", "stop"]
       ]
@@ -118,6 +136,8 @@
     { "name": "comfyui", "title": "ComfyUI", "icon": "images", "refresh": 3 }
   ],
   "renders": [
+    "comfyui.download_model",
+    "comfyui.download",
     "comfyui.run_workflow",
     "comfyui.run_template",
     "comfyui.generate_image",
@@ -130,6 +150,6 @@
     "comfycloud.get_output"
   ],
   "permissions": {
-    "network": ["127.0.0.1:8188", "localhost:8188", "127.0.0.1:8000", "localhost:8000"]
+    "network": ["127.0.0.1:8188", "localhost:8188", "127.0.0.1:8000", "localhost:8000", "huggingface.co"]
   }
 }

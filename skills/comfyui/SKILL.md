@@ -10,7 +10,7 @@ The ComfyUI plugin gives you one of two MCP servers, by the plugin's "Where it r
 - `comfyui`: comfy-mcp, driving the ComfyUI on this computer (or the address the setting names) through comfy-cli. Free to run, except partner models.
 - `comfycloud`: Comfy Cloud's own server. Every run is billed to the person's Comfy Cloud account.
 
-Use whichever one you have. If neither is there, say the plugin isn't set up and point to its page (Settings → Extensions → Plugins → comfyui); don't install anything yourself.
+Use whichever one you have. If neither is there, say the plugin isn't set up and point to its page (Settings → Plugins → comfyui); don't install anything yourself.
 
 ## On this computer (`comfyui`)
 

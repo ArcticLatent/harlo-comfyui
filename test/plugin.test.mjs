@@ -9,22 +9,30 @@ import vm from "node:vm";
 const code = readFileSync(new URL("../plugin.js", import.meta.url), "utf8");
 const manifest = JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8"));
 
-/** plugin.js loaded with `settings` and ComfyUI answering `routes` (path -> JSON or a function). */
-function load({ settings = {}, routes = {} } = {}) {
-  const registered = { panel: {}, action: {}, render: {} };
+/**
+ * plugin.js loaded with `settings`, ComfyUI answering `routes` (path -> JSON or a function), and
+ * `heads` (address -> headers) answering HEAD requests elsewhere.
+ */
+function load({ settings = {}, routes = {}, heads = {} } = {}) {
+  const registered = { panel: {}, action: {}, render: {}, describe: {} };
   const asked = [];
   const harlo = {
     panel: (name, fn) => (registered.panel[name] = fn),
     action: (name, fn) => (registered.action[name] = fn),
     render: (name, fn) => (registered.render[name] = fn),
+    describe: (name, fn) => (registered.describe[name] = fn),
     tool: () => {},
     command: () => {},
     on: () => {},
     settings: { get: async (key) => (key in settings ? settings[key] : (manifest.settings.find((s) => s.key === key)?.default ?? null)) },
     fetch: async (url, init = {}) => {
       asked.push({ url, method: init.method ?? "GET", body: init.body });
-      const allowed = manifest.permissions.network.some((h) => url.startsWith(`http://${h}/`));
+      const allowed = manifest.permissions.network.some((h) => url.startsWith(`http://${h}/`) || url.startsWith(`https://${h}/`));
       if (!allowed) throw new Error(`This plugin isn't allowed to reach ${url}`);
+      if (init.method === "HEAD") {
+        if (!(url in heads)) throw new Error("connection refused");
+        return { status: 302, ok: false, url, headers: heads[url], body: "", truncated: false, text: () => "", json: () => null };
+      }
       const path = url.replace(/^https?:\/\/[^/]+/, "");
       const route = Object.keys(routes).find((p) => path === p || path.startsWith(p + "?"));
       if (route === undefined) throw new Error("connection refused");
@@ -252,3 +260,56 @@ test("an answer with nothing to show draws nothing", async () => {
   const view = await p.render["comfyui.job"]({ tool: "comfyui.job", args: {}, result: "plain words" }, {});
   same(view, []);
 });
+
+const DREAMSHAPER = "https://huggingface.co/Lykon/dreamshaper-xl-turbo/resolve/main/DreamShaperXL_Turbo.safetensors";
+
+test("a model download asks with the file, where it goes, how big and where from", async () => {
+  const folders = { checkpoints: ["/srv/ComfyUI/models/checkpoints", "/srv/ComfyUI/output/checkpoints"] };
+  const { describe, asked } = load({
+    routes: { "/internal/folder_paths": folders },
+    heads: { [DREAMSHAPER]: { "x-linked-size": "6939220250", "content-length": "1068" } },
+  });
+  const said = await describe["comfyui.download_model"]({
+    tool: "comfyui.download_model",
+    args: { url: DREAMSHAPER, relative_path: "models/checkpoints", filename: "DreamShaperXL_Turbo.safetensors", wait: false },
+  });
+  same(said, {
+    wants: "download a model into ComfyUI",
+    details: [
+      { key: "File", value: "DreamShaperXL_Turbo.safetensors" },
+      { key: "Into", value: "/srv/ComfyUI/models/checkpoints" },
+      { key: "Size", value: "6.9 GB" },
+      { key: "From", value: "huggingface.co/Lykon/dreamshaper-xl-turbo/resolve/main/DreamShaperXL_Turbo.safetensors" },
+    ],
+  });
+  // The size is asked for, not the file: the redirect isn't followed.
+  assert.ok(asked.some((a) => a.url === DREAMSHAPER && a.method === "HEAD"));
+  assert.ok(!asked.some((a) => a.url === DREAMSHAPER && a.method !== "HEAD"));
+});
+
+test("without ComfyUI or a size, a download still says the file and where it goes", async () => {
+  const { describe } = load();
+  const said = await describe["comfyui.download_model"]({
+    tool: "comfyui.download_model",
+    args: { url: "https://example.com/lora.safetensors", relative_path: "models/loras", filename: "lora.safetensors" },
+  });
+  same(said, {
+    wants: "download a model into ComfyUI",
+    details: [
+      { key: "File", value: "lora.safetensors" },
+      { key: "Into", value: "ComfyUI's models/loras" },
+      { key: "From", value: "example.com/lora.safetensors" },
+    ],
+  });
+});
+
+test("waiting on a download says which one", async () => {
+  const { describe } = load();
+  const said = await describe["comfyui.download"]({
+    tool: "comfyui.download",
+    args: { action: "wait", download_id: "cf0f88e7aef5", timeout_seconds: 60 },
+  });
+  assert.equal(said.wants, "wait for a model download");
+  assert.equal(said.details[0].value, "cf0f88e7aef5");
+});
+
