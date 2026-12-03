@@ -39,7 +39,7 @@ Set "Where it runs" to Comfy Cloud and fill in a Comfy API key from [platform.co
 | Its code reaching `127.0.0.1` and `localhost` on ports 8188 and 8000 | The panel reads ComfyUI's state and outputs, and its buttons ask ComfyUI to stop a job, clear its queue or free memory. |
 | Its code reaching `huggingface.co` | When an agent asks to download a model from Hugging Face, the card asking you says how big the file is. Only the file's size is asked for (a `HEAD` request), never the file. Nothing else on the network. |
 
-Agents are told to download a model only when you ask, and to say first what it will change. To have Harlo ask before each download as well, add a rule to `harlo.jsonc`: `{ "action": "comfyui_download_model", "resource": "*", "effect": "ask" }`. The card then names the file, the ComfyUI folder it goes into, its size when Hugging Face says, and where it comes from, apart from the rule that asks. Allow once lets that one download run.
+Agents are told to download a model only when you ask, and to say first what it will change. To have Harlo ask before each download as well, add this rule to the `permissions` list in `harlo.jsonc`: `{ "action": "comfyui_download_model", "resource": "*", "effect": "ask" }`. Without it, Harlo's default rules let the download run without asking. The card then names the file, the ComfyUI folder it goes into, its size when Hugging Face says, and where it comes from, apart from the rule that asks. Allow once lets that one download run.
 
 Paid things are never run without your yes: partner models and Comfy Cloud runs are confirmed with you first, and comfy-mcp refuses to spend without it.
 
