@@ -7,7 +7,7 @@ A [Harlo](https://github.com/ArcticLatent/harlo) plugin that lets agents make pi
 - The **ComfyUI** panel beside sessions shows whether ComfyUI is running, the graphics card and its memory, the job in progress, and what was made lately. Its buttons stop the job, clear the queue and free the graphics memory. Picking a job names it in your message.
 - The plugin's page sets everything up: comfy-cli, ComfyUI itself, a starter model, and starting and stopping ComfyUI.
 
-It needs Harlo 2.2.0 or newer.
+It needs Harlo 2.2.0 or newer. [The plugin's page on harlo.run](https://harlo.run/plugins/comfyui) shows each step, with what to ask and what it looks like.
 
 ## Adding it
 
