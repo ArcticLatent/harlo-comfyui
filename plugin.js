@@ -212,8 +212,11 @@ function outputsIn(value, base) {
       add(fileUrl(base, v));
       return;
     }
+    // (Asked for inline pictures, `fetch_outputs` names each of its files again under `media`, by the
+    // saved file's resolved path alone: shown too, every picture would be there twice.)
+    const again = Array.isArray(v.files) && v.files.length > 0;
     for (const [key, item] of Object.entries(v)) {
-      if (!NOT_OUTPUTS.has(key)) walk(item, depth + 1);
+      if (!NOT_OUTPUTS.has(key) && !(again && key === "media")) walk(item, depth + 1);
     }
   };
   walk(value, 0);

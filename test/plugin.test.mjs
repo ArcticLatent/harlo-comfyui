@@ -249,6 +249,25 @@ test("downloaded outputs show from ComfyUI, with the words after the JSON", asyn
   assert.equal(all.find((x) => x.type === "video").src, "/w/generated/p_001.mp4", "a file where the address can't be reached");
 });
 
+test("files that the answer's media list names again show once", async () => {
+  const p = load();
+  const at = (name) => `http://127.0.0.1:8188/view?filename=${name}&subfolder=&type=output`;
+  const files = [
+    { url: at("a.png"), path: "/w/generated/p_000.png", size: 1 },
+    { url: at("b.mp4"), path: "/w/generated/p_001.mp4", size: 1 },
+  ];
+  // `fetch_outputs` with `inline_images` adds the list: resolved paths, here of a project behind a link.
+  const media = [
+    { path: "/real/w/generated/p_000.png", media_type: "image/png", bytes: 1, inline: true },
+    { path: "/real/w/generated/p_001.mp4", media_type: "video/mp4", bytes: 1, inline: false },
+  ];
+  const draw = async (value) =>
+    parts(await p.render["comfyui.fetch_outputs"]({ tool: "comfyui.fetch_outputs", args: {}, result: JSON.stringify(value) }, {}));
+  const shown = (all) => all.filter((x) => x.type === "image" || x.type === "video").map((x) => x.src);
+  same(shown(await draw({ prompt_id: "p", out_dir: "/w/generated", files, media })), [at("a.png"), at("b.mp4")]);
+  same(shown(await draw({ prompt_id: "p", media })), media.map((m) => m.path), "the list shows where it's the only one");
+});
+
 test("a queued run, a run still going and a failed one", async () => {
   const p = load();
   const draw = (value) => p.render["comfyui.run_workflow"]({ tool: "comfyui.run_workflow", args: {}, result: value }, {});
